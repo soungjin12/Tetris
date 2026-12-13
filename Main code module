@@ -1,0 +1,525 @@
+#include <Adafruit_GFX.h>         // 그래픽 라이브러리
+#include <Adafruit_NeoMatrix.h>   // NeoPixel 매트릭스 라이브러리
+#include <Adafruit_NeoPixel.h>    // NeoPixel LED 제어 라이브러리
+#include <string.h>               // 문자열 처리 라이브러리
+
+// =========================================================
+// 1. 하드웨어 및 게임 설정
+// =========================================================
+#define LED_PIN 6      // LED 매트릭스 데이터 핀
+#define BUZZER_PIN 7   // 부저(스피커) 핀
+#define RESET_BTN 5    // 리셋 버튼 핀
+
+#define MATRIX_WIDTH 8     // LED 매트릭스 가로 크기
+#define MATRIX_HEIGHT 32   // LED 매트릭스 세로 크기
+
+#define JOY_X A0      // 조이스틱 X축 아날로그 핀
+#define JOY_Y A1      // 조이스틱 Y축 아날로그 핀
+#define JOY_BTN 4     // 조이스틱 버튼 핀
+
+#define JOY_DEADZONE_LOW 300    // 조이스틱 데드존 하한값 (중립 구간)
+#define JOY_DEADZONE_HIGH 700   // 조이스틱 데드존 상한값 (중립 구간)
+
+#define BOARD_WIDTH MATRIX_WIDTH    // 게임 보드 가로 크기
+#define BOARD_HEIGHT MATRIX_HEIGHT  // 게임 보드 세로 크기
+
+// 매트릭스 설정: 상단 시작, 왼쪽 시작, 행 방향, 지그재그 배열
+#define MATRIX_TYPE (NEO_MATRIX_TOP + NEO_MATRIX_LEFT + NEO_MATRIX_ROWS + NEO_MATRIX_ZIGZAG)
+Adafruit_NeoMatrix matrix = Adafruit_NeoMatrix(MATRIX_WIDTH, MATRIX_HEIGHT, LED_PIN, MATRIX_TYPE, NEO_GRB + NEO_KHZ800);
+
+byte board[BOARD_HEIGHT][BOARD_WIDTH];  // 게임 보드 배열 (0은 빈칸, 1-7은 블록 타입)
+uint32_t colors[8];  // 블록 색상 배열
+
+// =========================================================
+// 2. 음악 관련 설정 (테트리스 테마)
+// =========================================================
+// 음계 주파수 정의
+#define NOTE_E4  349  // 미(E4)
+#define NOTE_B3  262  // 시(B3)
+#define NOTE_C4  277  // 도(C4)
+#define NOTE_D4  311  // 레(D4)
+#define NOTE_A3  233  // 라(A3)
+#define NOTE_G3  208  // 솔(G3)
+#define NOTE_F3  185  // 파(F3)
+#define NOTE_E3  175  // 미(E3)
+#define NOTE_GS3 220  // 솔#(G#3)
+
+// 테트리스 메인 테마 멜로디 (Korobeiniki)
+int melody[] = {
+  NOTE_E4, NOTE_B3, NOTE_C4, NOTE_D4, NOTE_C4, NOTE_B3, NOTE_A3, NOTE_A3, NOTE_C4, NOTE_E4, NOTE_D4, NOTE_C4, NOTE_B3, NOTE_C4, NOTE_D4, NOTE_E4, NOTE_C4, NOTE_A3, NOTE_A3,
+  0,  // 쉼표
+  NOTE_D4, NOTE_F3, NOTE_A3, NOTE_G3, NOTE_F3, NOTE_E4, NOTE_C4, NOTE_E4, NOTE_D4, NOTE_C4, NOTE_B3, NOTE_B3, NOTE_C4, NOTE_D4, NOTE_E4, NOTE_C4, NOTE_A3, NOTE_A3
+};
+
+// 음표의 길이 (4=4분음표, 8=8분음표 등)
+int noteDurations[] = {
+  4, 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 8, 4, 8, 8, 4, 4, 4, 4,
+  4,  // 쉼표 길이
+  3, 8, 4, 8, 8, 3, 8, 4, 8, 8, 4, 8, 8, 4, 4, 4, 4, 4
+};
+
+int melodyLength = sizeof(melody) / sizeof(int);  // 멜로디 총 음표 개수
+int currentNote = 0;           // 현재 재생 중인 음표 인덱스
+unsigned long nextNoteTime = 0;  // 다음 음표 재생 시각
+bool isBgmEnabled = true;      // BGM 활성화 여부
+
+// =========================================================
+// 3. 테트리스 블록 모양 정의
+// =========================================================
+const byte shapes[7][4][4] = {
+ {{0,0,0,0}, {1,1,1,1}, {0,0,0,0}, {0,0,0,0}},  // I 블록 (막대)
+ {{0,0,0,0}, {0,2,2,0}, {0,2,2,0}, {0,0,0,0}},  // O 블록 (정사각형)
+ {{0,0,0,0}, {0,3,0,0}, {3,3,3,0}, {0,0,0,0}},  // T 블록
+ {{0,0,0,0}, {0,4,4,0}, {4,4,0,0}, {0,0,0,0}},  // S 블록
+ {{0,0,0,0}, {5,5,0,0}, {0,5,5,0}, {0,0,0,0}},  // Z 블록
+ {{0,0,0,0}, {6,0,0,0}, {6,6,6,0}, {0,0,0,0}},  // L 블록
+ {{0,0,0,0}, {0,0,7,0}, {7,7,7,0}, {0,0,0,0}}   // J 블록
+};
+
+// =========================================================
+// 4. 현재 블록 구조체
+// =========================================================
+struct Block {
+  byte shape[4][4];  // 블록 모양 배열
+  int x, y;          // 블록 위치 (x, y 좌표)
+  int type;          // 블록 타입 (0-6)
+  int rotation;      // 회전 상태
+} current;  // 현재 떨어지는 블록
+
+// =========================================================
+// 5. 게임 상태 변수
+// =========================================================
+unsigned long lastMoveTime = 0;  // 마지막으로 블록이 내려간 시각
+unsigned long moveDelay = 500;   // 블록이 자동으로 내려가는 딜레이(ms)
+int score = 0;                   // 현재 점수
+bool gameOver = false;           // 게임 오버 상태
+bool gameStarted = false;        // 게임 시작 여부
+
+// =========================================================
+// 6. 함수 선언
+// =========================================================
+void handleInput();      // 조이스틱 입력 처리
+void spawnNewBlock();    // 새 블록 생성
+bool moveBlock(int dx, int dy);  // 블록 이동
+void rotateBlock();      // 블록 회전
+bool checkCollision(int x, int y, byte shape[4][4]);  // 충돌 감지
+void lockBlock();        // 블록 고정
+void clearLines();       // 완성된 줄 제거
+void drawGame();         // 게임 화면 그리기
+void clearBoard();       // 게임 보드 초기화
+void startAnimation();   // 게임 시작 애니메이션
+void showGameOver();     // 게임 오버 화면
+void resetGame();        // 게임 리셋
+void waitForStart();     // 시작 대기 화면
+void playClearSound();   // 줄 제거 효과음
+void updateBGM();        // BGM 업데이트
+
+// =========================================================
+// 7. 초기 설정
+// =========================================================
+void setup() {
+  // 핀 모드 설정
+  pinMode(BUZZER_PIN, OUTPUT);        // 부저 출력 모드
+  pinMode(RESET_BTN, INPUT_PULLUP);   // 리셋 버튼 풀업 입력 모드
+  noTone(BUZZER_PIN);                 // 부저 초기화 (소리 끄기)
+  
+  // LED 매트릭스 초기화
+  matrix.begin();
+  matrix.setBrightness(50);  // 밝기 설정 (0-255)
+
+  // 블록 색상 정의 (RGB)
+  colors[0] = matrix.Color(0, 0, 0);      // 빈칸 (검은색)
+  colors[1] = matrix.Color(0, 150, 150);  // I 블록 (청록색)
+  colors[2] = matrix.Color(150, 150, 0);  // O 블록 (노란색)
+  colors[3] = matrix.Color(100, 0, 100);  // T 블록 (보라색)
+  colors[4] = matrix.Color(0, 150, 0);    // S 블록 (초록색)
+  colors[5] = matrix.Color(150, 0, 0);    // Z 블록 (빨간색)
+  colors[6] = matrix.Color(0, 0, 150);    // L 블록 (파란색)
+  colors[7] = matrix.Color(150, 80, 0);   // J 블록 (주황색)
+  
+  pinMode(JOY_BTN, INPUT_PULLUP);  // 조이스틱 버튼 풀업 입력 모드
+  randomSeed(analogRead(A2));      // 난수 시드 초기화 (랜덤 블록 생성용)
+  clearBoard();                    // 게임 보드 초기화
+}
+
+// =========================================================
+// 8. 메인 루프
+// =========================================================
+void loop() {
+  // 리셋 버튼 체크 - 게임 중 언제든지 누르면 초기화면으로 돌아감
+  static unsigned long lastResetTime = 0;
+  if (digitalRead(RESET_BTN) == LOW && millis() - lastResetTime > 200) {
+    gameStarted = false;   // 게임 중지
+    resetGame();           // 게임 리셋
+    lastResetTime = millis();
+    return;
+  }
+
+  // 게임이 시작되지 않았으면 대기 화면 표시
+  if (!gameStarted) {
+    waitForStart();
+    return;
+  }
+
+  // 게임 오버 상태 처리
+  if (gameOver) {
+    showGameOver();      // 게임 오버 화면 표시
+    delay(2000);         // 2초 대기
+    gameStarted = false; // 대기 화면으로 복귀
+    return;
+  }
+
+  // 게임 진행 중
+  handleInput();  // 입력 처리
+  updateBGM();    // 배경 음악 재생
+
+  if (gameStarted) {
+    // 자동 낙하: 일정 시간마다 블록을 아래로 이동
+    if (millis() - lastMoveTime > moveDelay) {
+      if (!moveBlock(0, 1)) {  // 아래로 이동 실패 시
+        lockBlock();           // 블록 고정
+        clearLines();          // 완성된 줄 제거
+        spawnNewBlock();       // 새 블록 생성
+      }
+      lastMoveTime = millis();
+    }
+    drawGame();   // 화면 그리기
+    delay(20);    // 프레임 딜레이
+  }
+}
+
+// =========================================================
+// 9. BGM 업데이트 함수
+// =========================================================
+void updateBGM() {
+  if (!isBgmEnabled) return;  // BGM이 꺼져 있으면 종료
+  
+  // 다음 음표를 재생할 시간이 되면
+  if (millis() >= nextNoteTime) {
+    int noteDuration = 1000 / noteDurations[currentNote];  // 음표 길이 계산
+    
+    if (melody[currentNote] != 0) {
+      // 음표 재생 (80% 길이만 재생하여 음 사이 간격 확보)
+      tone(BUZZER_PIN, melody[currentNote], noteDuration * 0.8);
+    } else {
+      noTone(BUZZER_PIN);  // 쉼표일 때 소리 끄기
+    }
+    
+    nextNoteTime = millis() + noteDuration;  // 다음 음표 재생 시각 설정
+    currentNote = (currentNote + 1) % melodyLength;  // 다음 음표로 이동 (반복)
+  }
+}
+
+// =========================================================
+// 10. 줄 제거 효과음 재생
+// =========================================================
+void playClearSound() {
+  isBgmEnabled = false;  // BGM 일시 정지
+  tone(BUZZER_PIN, 1046, 80);  // 높은 도(C) 소리 재생
+  delay(100);
+  isBgmEnabled = true;   // BGM 재개
+  nextNoteTime = millis();  // 다음 음표 시각 리셋
+}
+
+// =========================================================
+// 11. 완성된 줄 제거 함수
+// =========================================================
+void clearLines() {
+  // 아래부터 위로 줄 검사
+  for (int i = BOARD_HEIGHT - 1; i >= 0; i--) { 
+    bool fullLine = true;
+    
+    // 해당 줄이 모두 채워졌는지 확인
+    for (int j = 0; j < BOARD_WIDTH; j++) {
+      if (board[i][j] == 0) { 
+        fullLine = false; 
+        break; 
+      }
+    }
+    
+    // 줄이 완성되었으면
+    if (fullLine) {
+      playClearSound();  // 효과음 재생
+      
+      // 깜빡임 애니메이션 (2회)
+      for (int blink = 0; blink < 2; blink++) {
+        // 흰색으로 표시
+        for (int j = 0; j < BOARD_WIDTH; j++) 
+          matrix.drawPixel(j, i, matrix.Color(200, 200, 200)); 
+        matrix.show(); 
+        delay(30);
+        
+        // 검은색으로 표시
+        for (int j = 0; j < BOARD_WIDTH; j++) 
+          matrix.drawPixel(j, i, matrix.Color(0, 0, 0)); 
+        matrix.show(); 
+        delay(30);
+      }
+      
+      // 위의 줄들을 아래로 이동
+      for (int k = i; k > 0; k--) {
+        for (int j = 0; j < BOARD_WIDTH; j++) 
+          board[k][j] = board[k-1][j];
+      }
+      
+      // 맨 위 줄 비우기
+      for (int j = 0; j < BOARD_WIDTH; j++) 
+        board[0][j] = 0;
+      
+      score += 10;  // 점수 증가
+      i++;  // 같은 줄 다시 검사 (위에서 내려온 줄 확인)
+      
+      // 속도 증가 (최소 100ms까지)
+      if (moveDelay > 100) moveDelay -= 20;
+    }
+  }
+}
+
+// =========================================================
+// 12. 시작 대기 화면
+// =========================================================
+void waitForStart() {
+  static unsigned long lastBlinkTime = 0;
+  static bool showText = true;
+  static bool isJoystickNeutral = false;
+  int yVal = analogRead(JOY_Y);
+
+  // 조이스틱이 중립 위치인지 확인
+  if (yVal > JOY_DEADZONE_LOW && yVal < JOY_DEADZONE_HIGH) 
+    isJoystickNeutral = true;
+
+  // 조이스틱을 위로 올리면 게임 시작
+  if (isJoystickNeutral && yVal < JOY_DEADZONE_LOW) {
+    startAnimation();      // 시작 애니메이션 재생
+    resetGame();           // 게임 초기화
+    gameStarted = true;    // 게임 시작 플래그 설정
+    isJoystickNeutral = false;
+    currentNote = 0;       // BGM을 처음부터 재생
+    nextNoteTime = millis();
+    return;
+  }
+
+  // 500ms마다 점 깜빡임
+  if (millis() - lastBlinkTime > 500) {
+    matrix.clear();
+    if (showText) {
+      // 중앙에 2x2 점 표시
+      matrix.drawPixel(3, 15, matrix.Color(50, 50, 50));
+      matrix.drawPixel(4, 15, matrix.Color(50, 50, 50));
+      matrix.drawPixel(3, 16, matrix.Color(50, 50, 50));
+      matrix.drawPixel(4, 16, matrix.Color(50, 50, 50));
+    }
+    matrix.show();
+    showText = !showText;  // 깜빡임 토글
+    lastBlinkTime = millis();
+  }
+}
+
+// =========================================================
+// 13. 조이스틱 입력 처리
+// =========================================================
+void handleInput() {
+  int xVal = analogRead(JOY_X);    // X축 값 읽기
+  int yVal = analogRead(JOY_Y);    // Y축 값 읽기
+  int btnState = digitalRead(JOY_BTN);  // 버튼 상태 읽기
+  static unsigned long lastMoveInputTime = 0;
+  static unsigned long lastButtonTime = 0;
+
+  // 버튼 누르면 블록 회전
+  if (btnState == LOW && millis() - lastButtonTime > 200) {
+    rotateBlock();
+    lastButtonTime = millis();
+  } 
+
+  // 150ms마다 입력 처리 (너무 빠른 입력 방지)
+  if (millis() - lastMoveInputTime > 150) { 
+    if (xVal < JOY_DEADZONE_LOW) 
+      moveBlock(1, 0);   // 오른쪽 이동
+    else if (xVal > JOY_DEADZONE_HIGH) 
+      moveBlock(-1, 0);  // 왼쪽 이동
+    
+    if (yVal > JOY_DEADZONE_HIGH) { 
+      if (moveBlock(0, 1)) score++;  // 아래로 빠르게 내리면 점수 증가
+    }
+    lastMoveInputTime = millis();
+  }
+}
+
+// =========================================================
+// 14. 새 블록 생성
+// =========================================================
+void spawnNewBlock() {
+  current.type = random(7);  // 랜덤으로 블록 타입 선택 (0-6)
+  current.x = BOARD_WIDTH / 2 - 2;  // 중앙 상단에 배치
+  current.y = 0;
+  current.rotation = 0;
+  memcpy(current.shape, shapes[current.type], sizeof(current.shape));  // 블록 모양 복사
+  
+  // 생성 위치에 이미 블록이 있으면 게임 오버
+  if (checkCollision(current.x, current.y, current.shape)) 
+    gameOver = true;
+}
+
+// =========================================================
+// 15. 블록 이동
+// =========================================================
+bool moveBlock(int dx, int dy) {
+  // 이동할 위치에 충돌이 없으면 이동
+  if (!checkCollision(current.x + dx, current.y + dy, current.shape)) {
+    current.x += dx;
+    current.y += dy;
+    return true;
+  }
+  return false;
+}
+
+// =========================================================
+// 16. 블록 회전
+// =========================================================
+void rotateBlock() {
+  byte rotated[4][4] = {0};
+  
+  // 시계 방향으로 90도 회전
+  for (int i = 0; i < 4; i++) {
+    for (int j = 0; j < 4; j++) 
+      rotated[j][3-i] = current.shape[i][j];
+  }
+  
+  // 회전한 위치에 충돌이 없으면 회전 적용
+  if (!checkCollision(current.x, current.y, rotated)) {
+    memcpy(current.shape, rotated, sizeof(current.shape));
+  }
+} 
+
+// =========================================================
+// 17. 충돌 감지
+// =========================================================
+bool checkCollision(int x, int y, byte shape[4][4]) {
+  for (int i = 0; i < 4; i++) {
+    for (int j = 0; j < 4; j++) {
+      if (shape[i][j] != 0) {  // 블록이 있는 칸만 검사
+        int nx = x + j, ny = y + i;
+        
+        // 보드 경계를 벗어나면 충돌
+        if (nx < 0 || nx >= BOARD_WIDTH || ny >= BOARD_HEIGHT) 
+          return true; 
+        
+        // 보드에 이미 블록이 있으면 충돌
+        if (ny >= 0 && board[ny][nx] != 0) 
+          return true; 
+      }
+    }
+  }
+  return false;
+}
+
+// =========================================================
+// 18. 블록 고정
+// =========================================================
+void lockBlock() {
+  // 현재 블록을 보드에 고정
+  for (int i = 0; i < 4; i++) {
+    for (int j = 0; j < 4; j++) {
+      if (current.shape[i][j] != 0) {
+        int ny = current.y + i, nx = current.x + j;
+        if (ny >= 0 && ny < BOARD_HEIGHT && nx >= 0 && nx < BOARD_WIDTH) 
+          board[ny][nx] = current.shape[i][j];
+      }
+    }
+  }
+}
+
+// =========================================================
+// 19. 게임 화면 그리기
+// =========================================================
+void drawGame() {
+  matrix.clear();
+  
+  // 고정된 블록들 그리기
+  for (int y = 0; y < BOARD_HEIGHT; y++) { 
+    for (int x = 0; x < BOARD_WIDTH; x++) { 
+      if (board[y][x] != 0) 
+        matrix.drawPixel(x, y, colors[board[y][x]]);
+    }
+  } 
+  
+  // 현재 떨어지는 블록 그리기
+  for (int i = 0; i < 4; i++) {
+    for (int j = 0; j < 4; j++) {
+      if (current.shape[i][j] != 0) {
+        int dx = current.x + j, dy = current.y + i;
+        if (dy >= 0 && dy < BOARD_HEIGHT) 
+          matrix.drawPixel(dx, dy, colors[current.shape[i][j]]);
+      }
+    }
+  } 
+  matrix.show();  // 화면 업데이트
+} 
+
+// =========================================================
+// 20. 게임 시작 애니메이션
+// =========================================================
+void startAnimation() {
+  // 대각선 웨이브 애니메이션
+  for (int wave = 0; wave < MATRIX_WIDTH + MATRIX_HEIGHT; wave++) {
+    matrix.clear();
+    for (int x = 0; x < MATRIX_WIDTH; x++) {
+      for (int y = 0; y < MATRIX_HEIGHT; y++) {
+        if (x + y == wave) {
+          // 무지개 색상 생성
+          uint32_t color = matrix.ColorHSV((wave * 65536 / 20), 255, 100);
+          matrix.drawPixel(x, y, color);
+        }
+      }
+    }
+    matrix.show();
+    tone(BUZZER_PIN, 300 + (wave * 15), 15);  // 상승하는 톤
+    delay(30);
+  }
+  noTone(BUZZER_PIN);
+  matrix.clear();
+  matrix.show();
+}
+
+// =========================================================
+// 21. 게임 오버 화면
+// =========================================================
+void showGameOver() {
+  isBgmEnabled = false;  // BGM 정지
+  noTone(BUZZER_PIN);
+  
+  // 빨간색 깜빡임 3회
+  for (int i = 0; i < 3; i++) {
+    matrix.clear(); 
+    matrix.show();
+    tone(BUZZER_PIN, 100, 150);  // 낮은 소리
+    delay(300);
+    
+    // 전체 화면 빨간색
+    for (int x = 0; x < BOARD_WIDTH; x++) {
+      for (int y = 0; y < BOARD_HEIGHT; y++) 
+        matrix.drawPixel(x, y, matrix.Color(100, 0, 0)); 
+    }
+    matrix.show(); 
+    noTone(BUZZER_PIN); 
+    delay(300);
+  }
+}
+
+// =========================================================
+// 22. 게임 보드 초기화
+// =========================================================
+void clearBoard() {
+  memset(board, 0, sizeof(board));  // 보드 전체를 0으로 초기화
+}
+
+// =========================================================
+// 23. 게임 리셋
+// =========================================================
+void resetGame() {
+  clearBoard();         // 보드 초기화
+  score = 0;            // 점수 리셋
+  gameOver = false;     // 게임 오버 상태 해제
+  moveDelay = 500;      // 낙하 속도 초기화
+  spawnNewBlock();      // 첫 블록 생성
+}
